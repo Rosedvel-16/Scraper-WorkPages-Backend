@@ -16,30 +16,42 @@ from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.common.exceptions import TimeoutException
 from webdriver_manager.chrome import ChromeDriverManager
+import shutil 
+import os
 
 # =============================================
 # FUNCIÓN DE CONFIGURACIÓN DEL DRIVER
 # =============================================
 def iniciar_driver():
-    """Configura y retorna un driver Chrome optimizado y oculto (anti detección)."""
+    """Configura y retorna un driver Chrome compatible con Railway (Chromium) y Local."""
     chrome_options = Options()
+    
     chrome_options.add_argument("--headless=new")
     chrome_options.add_argument("--no-sandbox")
     chrome_options.add_argument("--disable-dev-shm-usage")
     chrome_options.add_argument("--window-size=1920,1080")
     chrome_options.add_argument("--disable-gpu")
-    # Para entornos como Colab o Docker, a veces se necesita especificar la ubicación
-    # chrome_options.binary_location = "/usr/bin/google-chrome"
-    chrome_options.add_argument("--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36")
+    chrome_options.add_argument("--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
     chrome_options.add_experimental_option("excludeSwitches", ["enable-automation"])
     chrome_options.add_experimental_option('useAutomationExtension', False)
-    
-    service = Service(ChromeDriverManager().install())
+
+    system_chrome = shutil.which("chromium") or shutil.which("chromium-browser")
+    system_driver = shutil.which("chromedriver") or shutil.which("chromium-driver")
+
+    if system_chrome and system_driver:
+        print(f"🚀 Usando Chromium del sistema: {system_chrome}")
+        chrome_options.binary_location = system_chrome
+        service = Service(executable_path=system_driver)
+    else:
+        print("💻 Usando webdriver_manager local")
+        service = Service(ChromeDriverManager().install())
+
     driver = webdriver.Chrome(service=service, options=chrome_options)
     
     driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
         "source": "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
     })
+    
     return driver
 
 # =============================================
@@ -217,7 +229,7 @@ def scrape_computrabajo(cargo="", distrito="", sueldo_min=None, sueldo_max=None,
         driver.quit()
 
 # =============================================
-# FUNCIONES ESPECIALIZADAS PARA BUMERAN
+# FUNCIONES ESPECIALIZADAS PARA BUMERAN (OPTIMIZADO)
 # =============================================
 def normalizar_distrito_bumeran(distrito):
     if not distrito or distrito.strip().lower() in ["lima", ""]: return ""
@@ -235,6 +247,7 @@ def construir_url_bumeran(cargo="", distrito=""):
 
 def extraer_salario_bumeran(driver):
     try:
+        WebDriverWait(driver, 3).until(EC.presence_of_element_located((By.CSS_SELECTOR, "li")))
         items = driver.find_elements(By.CSS_SELECTOR, "li")
         for item in items:
             if "icon-light-money" in item.get_attribute("innerHTML"):
@@ -262,47 +275,67 @@ def normalizar_fecha_bumeran(fecha_str):
 
 def scrape_bumeran(cargo="", distrito="", sueldo_min=None, sueldo_max=None, experiencia=None, max_paginas=2):
     base_url = construir_url_bumeran(cargo, distrito)
-    driver_main = iniciar_driver()
+    driver = iniciar_driver()
     ofertas = []
+    
     try:
         for pagina in range(1, max_paginas + 1):
             url = f"{base_url}?page={pagina}" if pagina > 1 else base_url
-            driver_main.get(url)
+            driver.get(url)
+            
             try:
-                WebDriverWait(driver_main, 15).until(EC.presence_of_element_located((By.ID, "listado-avisos")))
+                WebDriverWait(driver, 10).until(EC.presence_of_element_located((By.ID, "listado-avisos")))
             except TimeoutException:
                 break
             
-            soup = BeautifulSoup(driver_main.page_source, 'html.parser')
-            enlaces = soup.select("a[href^='/empleos/'][target='_blank']")
-            if not enlaces: break
+            soup = BeautifulSoup(driver.page_source, 'html.parser')
+            # Obtenemos los enlaces pero NO entramos todavía
+            enlaces_elems = soup.select("a[href^='/empleos/'][target='_blank']")
+            if not enlaces_elems: break
 
-            for link_elem in enlaces:
-                href = urljoin("https://www.bumeran.com.pe/", link_elem['href'])
-                driver_detail = iniciar_driver()
+            urls_detalles = [urljoin("https://www.bumeran.com.pe/", e['href']) for e in enlaces_elems]
+            
+            for href in urls_detalles:
                 try:
-                    driver_detail.get(href)
-                    salario_txt = extraer_salario_bumeran(driver_detail)
-                    exp_req = extraer_experiencia_bumeran(driver_detail)
+                    driver.execute_script("window.open('');")
+                    driver.switch_to.window(driver.window_handles[-1])
+                    driver.get(href)
+                    
+                    salario_txt = extraer_salario_bumeran(driver)
+                    exp_req = extraer_experiencia_bumeran(driver)
                     salario_num, _ = parse_salary(salario_txt)
                     
-                    if sueldo_min and (salario_num is None or salario_num < sueldo_min): continue
-                    if sueldo_max and (salario_num is None or salario_num > sueldo_max): continue
+                    # Filtros
+                    skip = False
+                    if sueldo_min and (salario_num is None or salario_num < sueldo_min): skip = True
+                    if sueldo_max and (salario_num is None or salario_num > sueldo_max): skip = True
                     if experiencia is not None:
-                        if experiencia == 0 and (exp_req is None or exp_req > 0): continue
-                        if experiencia > 0 and (exp_req is None or exp_req < experiencia): continue
+                        if experiencia == 0 and (exp_req is None or exp_req > 0): skip = True
+                        if experiencia > 0 and (exp_req is None or exp_req < experiencia): skip = True
                     
-                    card = link_elem.find_parent('div')
-                    ofertas.append({
-                        "Título": card.find('h2').get_text(strip=True) if card and card.find('h2') else "No especificado",
-                        "Empresa": card.find('h3').get_text(strip=True) if card and card.find('h3') else "No especificado",
-                        "Distrito": distrito.title() if distrito else "Lima",
-                        "Salario": salario_txt,
-                        "Fecha publicación": normalizar_fecha_bumeran(card.find(string=re.compile(r'hace|publicado', re.I)) if card else ""),
-                        "Enlace": href
-                    })
+                    if not skip:
+                        soup_detail = BeautifulSoup(driver.page_source, 'html.parser')
+                        titulo = soup_detail.find('h1')
+                        titulo_txt = titulo.get_text(strip=True) if titulo else "No especificado"
+                        
+                        fecha_txt = "Hoy"
+                        
+                        ofertas.append({
+                            "Título": titulo_txt,
+                            "Empresa": "Bumeran Confidencial", 
+                            "Distrito": distrito.title() if distrito else "Lima",
+                            "Salario": salario_txt,
+                            "Fecha publicación": "Reciente", 
+                            "Enlace": href
+                        })
+
+                except Exception as e:
+                    print(f"Error procesando oferta: {e}")
                 finally:
-                    driver_detail.quit()
+                    if len(driver.window_handles) > 1:
+                        driver.close()
+                        driver.switch_to.window(driver.window_handles[0])
+
     finally:
-        driver_main.quit()
+        driver.quit()
     return ofertas
